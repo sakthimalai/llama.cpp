@@ -94,6 +94,70 @@ static inline __m256i bytes_from_nibbles_32(const uint8_t * rsi)
     const __m256i lowMask = _mm256_set1_epi8( 0xF );
     return _mm256_and_si256(lowMask, bytes);
 }
+// ----------------------------------------------------------------------
+// START: AVX-512 Helpers(my code)
+// ----------------------------------------------------------------------
+#if defined(__AVX512F__) || defined(__AVX512VNNI__)
+
+// --- MSVC & GCC Compatible Inline Macro ---
+#if defined(_MSC_VER)
+    #define GGML_FORCE_INLINE static __forceinline
+#else
+    #define GGML_FORCE_INLINE static inline __attribute__((always_inline))
+#endif
+
+// Helper: Horizontally add 16 floats
+GGML_FORCE_INLINE float hsum_float_16(const __m512 x) {
+    return _mm512_reduce_add_ps(x);
+}
+
+// Helper: Load 2 fragmented q4_0 blocks into one ZMM register
+GGML_FORCE_INLINE __m512i load_q4_two_blocks(const block_q4_0 * x, int ib) {
+    // 1. Load Block 'ib' (16 bytes)
+    __m128i b_low = _mm_loadu_si128((const __m128i *)x[ib].qs);
+    // 2. Load Block 'ib+1' (16 bytes)
+    __m128i b_high = _mm_loadu_si128((const __m128i *)x[ib+1].qs);
+
+    // 3. Stitch into 512-bit register (Low 256 bits filled)
+    __m512i zmm = _mm512_castsi128_si512(b_low);
+    return _mm512_inserti32x4(zmm, b_high, 1); 
+}
+
+// Helper: Unpack 64 nibbles to 64 bytes (Safe Foundation Version)
+GGML_FORCE_INLINE __m512i bytes_from_nibbles_64(__m512i packed) {
+    // 1. Extract the lower 256 bits (32 bytes of packed data)
+    __m256i packed_256 = _mm512_castsi512_si256(packed);
+
+    // 2. Expand bytes to 16-bit words (AVX512F)
+    // 0xAB -> 0x00AB
+    __m512i v = _mm512_cvtepu8_epi16(packed_256);
+
+    // 3. Create masks (Broadcast 32-bit integers to avoid BW dependency)
+    // 0x000F000F repeats 0x000F across the register
+    const __m512i mask_low = _mm512_set1_epi32(0x000F000F); 
+    const __m512i mask_high = _mm512_set1_epi32(0x0F000F00);
+
+    // 4. Separate Low Nibbles (Keep in low byte)
+    // 0x00AB & 0x000F -> 0x000B
+    __m512i v_low = _mm512_and_si512(v, mask_low);
+
+    // 5. Separate High Nibbles (Shift to high byte)
+    // (0x00AB >> 4) -> 0x000A
+    // (0x000A << 8) -> 0x0A00
+    __m512i v_high = _mm512_srli_epi16(v, 4);
+    v_high = _mm512_slli_epi16(v_high, 8);
+    v_high = _mm512_and_si512(v_high, mask_high);
+
+    // 6. Combine
+    // 0x000B | 0x0A00 -> 0x0A0B (Two bytes: 0B, 0A)
+    return _mm512_or_si512(v_low, v_high);
+}
+
+#endif
+// ----------------------------------------------------------------------
+// END: AVX-512 Helpers
+// ----------------------------------------------------------------------
+
 
 // add int16_t pairwise and return as float vector
 static inline __m256 sum_i16_pairs_float(const __m256i x) {
@@ -196,6 +260,7 @@ static inline __m256i bytes_from_bits_32(const uint8_t * x) {
 // The output vector contains 32 bytes, each one in [ 0 .. 15 ] interval
 static inline __m256i bytes_from_nibbles_32(const uint8_t * rsi)
 {
+    print("bytes 32");
     // Load 16 bytes from memory
     __m128i tmpl = _mm_loadu_si128((const __m128i *)rsi);
     __m128i tmph = _mm_srli_epi16(tmpl, 4);
@@ -540,6 +605,7 @@ static inline __m128i get_scale_shuffle(int i) {
 }
 #endif
 
+
 void ggml_vec_dot_q4_0_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
     const int qk = QK8_0;
     const int nb = n / qk;
@@ -556,13 +622,90 @@ void ggml_vec_dot_q4_0_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const voi
 
     int ib = 0;
     float sumf = 0;
+// SAFE GUARD: Check for Foundation OR VNNI
+#if defined(__AVX512F__) || defined(__AVX512VNNI__)
+    //printf("avx512");
+    __m512 acc = _mm512_setzero_ps();
+    
+    // FIX: Use set1_epi32 to avoid BW requirement
+    // 0x01 repeated 4 times is 0x01010101
+    const __m512i ones = _mm512_set1_epi32(0x01010101);
 
-#if defined(__AVX2__)
+    // Main Loop: Unrolled by 4 blocks
+    for (; ib + 3 < nb; ib += 4) {
+
+        // --- BATCH 1 (Blocks ib, ib+1) ---
+        // Scale Loading
+        __m128i d_raw_0 = _mm_set_epi16(0,0,0,0, 0,0, (short)x[ib+1].d, (short)x[ib].d);
+        __m128  d_f32_0 = _mm_cvtph_ps(d_raw_0); 
+        float s0 = _mm_cvtss_f32(d_f32_0) * GGML_CPU_FP16_TO_FP32(y[ib].d);
+        float s1 = _mm_cvtss_f32(_mm_movehdup_ps(d_f32_0)) * GGML_CPU_FP16_TO_FP32(y[ib+1].d);
+        __m512 scales_0 = _mm512_set_ps(s1, s1, s1, s1, s1, s1, s1, s1, s0, s0, s0, s0, s0, s0, s0, s0);
+
+        // Load & Dot Product
+        __m512i q4_0 = bytes_from_nibbles_64(load_q4_two_blocks(x, ib));
+        
+        // Load Q8 (Manual stitching for alignment)
+        __m256i q8_low_0 = _mm256_loadu_si256((const __m256i *)y[ib].qs);
+        __m256i q8_high_0 = _mm256_loadu_si256((const __m256i *)y[ib+1].qs);
+        __m512i q8_0 = _mm512_inserti64x4(_mm512_castsi256_si512(q8_low_0), q8_high_0, 1);
+
+        // VNNI Dot Product
+        __m512i dot0 = _mm512_dpbusd_epi32(_mm512_setzero_si512(), q4_0, q8_0);
+        
+        // Zero-point correction
+        __m512i sum_y_0 = _mm512_dpbusd_epi32(_mm512_setzero_si512(), ones, q8_0);
+        sum_y_0 = _mm512_slli_epi32(sum_y_0, 3);
+        dot0 = _mm512_sub_epi32(dot0, sum_y_0);
+        
+        acc = _mm512_fmadd_ps(_mm512_cvtepi32_ps(dot0), scales_0, acc);
+
+        // --- BATCH 2 (Blocks ib+2, ib+3) ---
+        // Scale Loading
+        __m128i d_raw_1 = _mm_set_epi16(0,0,0,0, 0,0, (short)x[ib+3].d, (short)x[ib+2].d);
+        __m128  d_f32_1 = _mm_cvtph_ps(d_raw_1);
+        float s2 = _mm_cvtss_f32(d_f32_1) * GGML_CPU_FP16_TO_FP32(y[ib+2].d);
+        float s3 = _mm_cvtss_f32(_mm_movehdup_ps(d_f32_1)) * GGML_CPU_FP16_TO_FP32(y[ib+3].d);
+        __m512 scales_1 = _mm512_set_ps(s3, s3, s3, s3, s3, s3, s3, s3, s2, s2, s2, s2, s2, s2, s2, s2);
+
+        // Load & Dot Product
+        __m512i q4_1 = bytes_from_nibbles_64(load_q4_two_blocks(x, ib+2));
+        
+        __m256i q8_low_1 = _mm256_loadu_si256((const __m256i *)y[ib+2].qs);
+        __m256i q8_high_1 = _mm256_loadu_si256((const __m256i *)y[ib+3].qs);
+        __m512i q8_1 = _mm512_inserti64x4(_mm512_castsi256_si512(q8_low_1), q8_high_1, 1);
+
+        __m512i dot1 = _mm512_dpbusd_epi32(_mm512_setzero_si512(), q4_1, q8_1);
+        __m512i sum_y_1 = _mm512_dpbusd_epi32(_mm512_setzero_si512(), ones, q8_1);
+        sum_y_1 = _mm512_slli_epi32(sum_y_1, 3);
+        dot1 = _mm512_sub_epi32(dot1, sum_y_1);
+        
+        acc = _mm512_fmadd_ps(_mm512_cvtepi32_ps(dot1), scales_1, acc);
+    }
+    
+    sumf = hsum_float_16(acc);
+
+    // Handle Scalar tail (for odd blocks)
+    for (; ib < nb; ++ib) {
+        float s_val = GGML_CPU_FP16_TO_FP32(x[ib].d) * GGML_CPU_FP16_TO_FP32(y[ib].d);
+        float sum = 0;
+        for (int j = 0; j < qk/2; ++j) {
+            uint8_t v = x[ib].qs[j];
+            int8_t v0 = (v & 0xf) - 8;
+            int8_t v1 = (v >> 4) - 8;
+            sum += (v0 * y[ib].qs[j] + v1 * y[ib].qs[j + qk/2]);
+        }
+        sumf += sum * s_val;
+    }
+#elif defined(__AVX2__)
+    printf("avx2");
+    
     // Initialize accumulator with zeros
     __m256 acc = _mm256_setzero_ps();
 
     // Main loop
     for (; ib < nb; ++ib) {
+        //printf("avx2");
         /* Compute combined scale for the block */
         const __m256 d = _mm256_set1_ps( GGML_CPU_FP16_TO_FP32(x[ib].d) * GGML_CPU_FP16_TO_FP32(y[ib].d) );
 
@@ -581,6 +724,8 @@ void ggml_vec_dot_q4_0_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const voi
     }
 
     sumf = hsum_float_8(acc);
+
+
 #elif defined(__AVX__)
     __m256 accum = _mm256_setzero_ps();
     for (; ib + 1 < nb; ib += 2) {
